@@ -14,6 +14,7 @@
 
 use std::time::Duration;
 
+use drift_rs::OrderExt;
 use drift_rs::{
     math::constants::{BASE_PRECISION_U64, PRICE_PRECISION_U64, QUOTE_PRECISION},
     types::{
@@ -479,7 +480,7 @@ fn evaluate_side(
 ) -> (bool, bool) {
     let existing = user.orders.iter().find(|o| {
         o.market_index == market_index
-            && o.market_type == MarketType::Perp
+            && o.market_type() == Some(MarketType::Perp)
             && o.user_order_id == user_order_id
             && o.base_asset_amount > o.base_asset_amount_filled
     });
@@ -535,15 +536,16 @@ mod tests {
     }
 
     fn resting_order(price: u64, filled: u64, total: u64) -> Order {
-        Order {
+        let mut order = Order {
             market_index: 0,
-            market_type: MarketType::Perp,
             user_order_id: USER_ORDER_ID_BID,
             base_asset_amount: total,
             base_asset_amount_filled: filled,
             price,
             ..Default::default()
-        }
+        };
+        order.set_market_type(MarketType::Perp);
+        order
     }
 
     #[test]
@@ -589,14 +591,15 @@ mod tests {
     #[test]
     fn evaluate_side_ignores_other_markets_and_side() {
         let mut orders = [Order::default(); 32];
-        orders[0] = Order {
+        let mut order = Order {
             market_index: 1,
-            market_type: MarketType::Perp,
             user_order_id: USER_ORDER_ID_BID,
             base_asset_amount: 100,
             price: 100,
             ..Default::default()
         };
+        order.set_market_type(MarketType::Perp);
+        orders[0] = order;
         let user = User { orders, ..Default::default() };
         let (needed, _) = evaluate_side(&user, 0, USER_ORDER_ID_BID, 100, 1000, 10);
         assert!(needed);

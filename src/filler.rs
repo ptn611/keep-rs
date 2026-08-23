@@ -7,6 +7,7 @@ use std::{
 
 use anchor_lang::Discriminator;
 use dashmap::DashMap;
+use drift_rs::OrderExt;
 use drift_rs::{
     constants::PROGRAM_ID,
     dlob::{
@@ -206,7 +207,7 @@ impl FillerBot {
                                 continue;
                             }
                             let (start_price, end_price, duration) = (order_params.auction_start_price.unwrap_or_default(), order_params.auction_end_price.unwrap_or_default(), order_params.auction_duration.unwrap_or_default());
-                            let order = Order {
+                            let mut order = Order {
                                 slot: slot + 1,
                                 price: order_params.price,
                                 base_asset_amount: order_params.base_asset_amount,
@@ -215,18 +216,18 @@ impl FillerBot {
                                 auction_start_price: start_price,
                                 auction_end_price: end_price,
                                 max_ts: order_params.max_ts.unwrap_or_default(),
-                                oracle_price_offset: order_params.oracle_price_offset.unwrap_or_default(),
+                                offset: order_params.offset.unwrap_or_default(),
                                 market_index: order_params.market_index,
-                                order_type: order_params.order_type,
-                                market_type: order_params.market_type,
-                                direction: order_params.direction,
-                                reduce_only: order_params.reduce_only,
-                                post_only: order_params.post_only != PostOnlyParam::None,
-                                immediate_or_cancel: order_params.immediate_or_cancel(),
-                                trigger_condition: order_params.trigger_condition,
-                                bit_flags: order_params.bit_flags,
                                 ..Default::default()
                             };
+                            order.set_order_type(order_params.order_type);
+                            order.set_market_type(order_params.market_type);
+                            order.set_direction(order_params.direction);
+                            order.set_reduce_only(order_params.reduce_only);
+                            order.set_post_only(order_params.post_only != PostOnlyParam::None);
+                            order.set_immediate_or_cancel(order_params.immediate_or_cancel());
+                            order.set_trigger_condition(order_params.trigger_condition);
+                            order.set_bit_flags(order_params.bit_flags);
 
                             let reserve_price = perp_market.reserve_price();
                             let vamm_price = if order_params.direction == PositionDirection::Long {
@@ -248,7 +249,7 @@ impl FillerBot {
                                     }
                                 }
                                 OrderType::Limit => {
-                                    match order.get_limit_price(Some(oracle_price), Some(vamm_price), slot + 1, perp_market.price_tick(), false, None) {
+                                    match order.get_limit_price(Some(oracle_price), Some(vamm_price), slot + 1, perp_market.price_tick(), false, None, None) {
                                         Ok(Some(p)) => p,
                                         _ => {
                                             log::warn!(target: TARGET, "could not get limit price: {order_params:?}, skipping...");
@@ -635,8 +636,8 @@ async fn try_auction_fill(
                 .expect("trigger order exists");
 
             let trigger_above = matches!(
-                actual_order.trigger_condition,
-                OrderTriggerCondition::Above | OrderTriggerCondition::TriggeredAbove
+                actual_order.trigger_condition(),
+                Some(OrderTriggerCondition::Above) | Some(OrderTriggerCondition::TriggeredAbove)
             );
 
             let can_trigger = if trigger_above && trigger_price > actual_order.trigger_price {
