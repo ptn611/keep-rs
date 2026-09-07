@@ -1,6 +1,7 @@
 //! Rust Keeper Bot
 use std::sync::Arc;
 
+mod absorb;
 mod filler;
 mod http;
 mod liquidator;
@@ -11,15 +12,15 @@ mod util;
 use crate::{
     filler::FillerBot,
     http::{
-        dashboard_api_handler, dashboard_handler, health_handler, metrics_handler,
-        DashboardStateRef, Metrics,
+        DashboardStateRef, Metrics, dashboard_api_handler, dashboard_handler, health_handler,
+        metrics_handler,
     },
     liquidator::LiquidatorBot,
     quoter::QuoterBot,
 };
 use clap::Parser;
 
-use drift_rs::{types::MarketId, DriftClient, RpcClient, Wallet};
+use drift_rs::{DriftClient, RpcClient, Wallet, types::MarketId};
 use mimalloc::MiMalloc;
 
 #[global_allocator]

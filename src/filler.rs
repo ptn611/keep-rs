@@ -9,26 +9,26 @@ use anchor_lang::Discriminator;
 use dashmap::DashMap;
 use drift_rs::OrderExt;
 use drift_rs::{
+    DriftClient, GrpcSubscribeOpts, Pubkey, TransactionBuilder, Wallet,
     constants::PROGRAM_ID,
     dlob::{
-        CrossesAndTopMakers, CrossingRegion, DLOBNotifier, MakerCrosses, OrderKind, TakerOrder,
-        DLOB,
+        CrossesAndTopMakers, CrossingRegion, DLOB, DLOBNotifier, MakerCrosses, OrderKind,
+        TakerOrder,
     },
     event_subscriber::DriftEvent,
     ffi::calculate_auction_price,
     grpc::{
-        grpc_subscriber::{AccountFilter, GrpcConnectionOpts},
         AccountUpdate, TransactionUpdate,
+        grpc_subscriber::{AccountFilter, GrpcConnectionOpts},
     },
     priority_fee_subscriber::PriorityFeeSubscriber,
     swift_order_subscriber::{SignedOrderInfo, SwiftOrderStream},
     types::{
-        accounts::{PerpMarket, User, UserStats},
-        CommitmentConfig, FeeTier, MarketId, MarketPrecision, MarketStatus, MarketType, Order,
+        AMM, CommitmentConfig, FeeTier, MarketId, MarketPrecision, MarketStatus, MarketType, Order,
         OrderTriggerCondition, OrderType, PositionDirection, PostOnlyParam,
-        RpcSendTransactionConfig, VersionedMessage, VersionedTransaction, AMM,
+        RpcSendTransactionConfig, VersionedMessage, VersionedTransaction,
+        accounts::{PerpMarket, User, UserStats},
     },
-    DriftClient, GrpcSubscribeOpts, Pubkey, TransactionBuilder, Wallet,
 };
 use futures_util::StreamExt;
 use solana_account_decoder_client_types::UiAccountEncoding;
@@ -41,9 +41,9 @@ use solana_transaction_status_client_types::UiTransactionEncoding;
 use tokio::{runtime::Handle, sync::RwLock};
 
 use crate::{
+    Config, UseMarkets,
     http::Metrics,
     util::{OrderSlotLimiter, PendingTxMeta, PendingTxs, PythPriceUpdate, TxIntent},
-    Config, UseMarkets,
 };
 
 const TARGET: &str = "filler";
@@ -360,6 +360,7 @@ impl FillerBot {
                                 },
                                 perp_market,
                                 oracle_stale_for_amm,
+                                slot,
                             ).await;
                         }
 
@@ -565,6 +566,7 @@ async fn try_auction_fill(
     is_vamm_inactive: impl Fn(&MakerCrosses) -> bool,
     perp_market: PerpMarket,
     oracle_stale_for_amm: bool,
+    slot: u64,
 ) {
     let filler_account_data = drift
         .try_get_account::<User>(&filler_subaccount)
@@ -684,8 +686,8 @@ async fn try_auction_fill(
             }
 
             if let Ok(pos) = taker_account_data.get_perp_position(market_index) {
-                if let Ok((base_asset_amount, _limit_price)) =
-                    perp_market.calculate_base_asset_amount_for_amm_to_fulfill(
+                if let Ok((base_asset_amount, _limit_price)) = perp_market
+                    .calculate_base_asset_amount_for_amm_to_fulfill(
                         taker_account_data
                             .orders
                             .iter()
@@ -700,8 +702,7 @@ async fn try_auction_fill(
                 {
                     // if user position is less than min order size, step size is the threshold
                     let amm_size_threshold = if !taker_order.is_reduce_only()
-                        && pos.base_asset_amount.unsigned_abs()
-                            > perp_market.amm.min_order_size
+                        && pos.base_asset_amount.unsigned_abs() > perp_market.amm.min_order_size
                     {
                         perp_market.amm.min_order_size
                     } else {
@@ -728,6 +729,45 @@ async fn try_auction_fill(
                 maker_accounts = top_maker_asks.clone();
             } else {
                 maker_accounts = top_maker_bids.clone();
+            }
+        }
+
+        // Absorb discovery (AUDIT_PLAN_ABSORB_ORDER.md §4): DLOB never contains
+        // queue makers, so scan subscribed users when the taker is
+        // triggered-origin. Contract gates stay the backstop for misroutes.
+        // Duplicate writable makers would fail the tx, so exclude makers that
+        // are already in the list (derived subaccount addresses).
+        if let Some(taker_order_data) = taker_account_data
+            .orders
+            .iter()
+            .find(|o| o.order_id == taker_order.order_id)
+        {
+            if crate::absorb::is_triggered_origin_order(taker_order_data) {
+                let mut known: std::collections::BTreeSet<Pubkey> = maker_accounts
+                    .iter()
+                    .map(|m| Wallet::derive_user_account(&m.authority, m.sub_account_id))
+                    .collect();
+                let room = 16usize.saturating_sub(maker_accounts.len());
+                let want = room.min(crate::absorb::MAX_ABSORB_MAKERS_PER_FILL);
+                if want > 0 {
+                    for (maker_pubkey, _order_id) in crate::absorb::find_absorb_makers(
+                        drift.backend().account_map(),
+                        MarketId::new(market_index, MarketType::Perp),
+                        crosses.taker_direction,
+                        slot,
+                        want + maker_accounts.len(),
+                    ) {
+                        if !known.insert(maker_pubkey) {
+                            continue;
+                        }
+                        if let Ok(maker) = drift.try_get_account::<User>(&maker_pubkey) {
+                            maker_accounts.push(maker);
+                            if maker_accounts.len() >= 16 {
+                                break;
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -905,8 +945,12 @@ fn amm_wants_to_jit_make(
     taker_direction: PositionDirection,
 ) -> bool {
     let amm_wants_to_jit_make = match taker_direction {
-        PositionDirection::Long => amm.base_asset_amount_with_amm.as_i128() < -(order_step_size as i128),
-        PositionDirection::Short => amm.base_asset_amount_with_amm.as_i128() > order_step_size as i128,
+        PositionDirection::Long => {
+            amm.base_asset_amount_with_amm.as_i128() < -(order_step_size as i128)
+        }
+        PositionDirection::Short => {
+            amm.base_asset_amount_with_amm.as_i128() > order_step_size as i128
+        }
     };
     amm_wants_to_jit_make && amm.amm_jit_intensity > 0
 }
@@ -1502,38 +1546,94 @@ mod tests {
     #[test]
     fn amm_wants_to_jit_make_long_when_short_inventory() {
         // AMM is short (negative base) beyond one step size -> wants to make on longs
-        assert!(amm_wants_to_jit_make(&amm(-101, 1), 100, PositionDirection::Long));
-        assert!(amm_wants_to_jit_make(&amm(-100_000, 1), 100, PositionDirection::Long));
+        assert!(amm_wants_to_jit_make(
+            &amm(-101, 1),
+            100,
+            PositionDirection::Long
+        ));
+        assert!(amm_wants_to_jit_make(
+            &amm(-100_000, 1),
+            100,
+            PositionDirection::Long
+        ));
     }
 
     #[test]
     fn amm_wants_to_jit_make_long_boundary_exclusive() {
         // base == -step_size is NOT enough (strict <)
-        assert!(!amm_wants_to_jit_make(&amm(-100, 1), 100, PositionDirection::Long));
-        assert!(!amm_wants_to_jit_make(&amm(-99, 1), 100, PositionDirection::Long));
+        assert!(!amm_wants_to_jit_make(
+            &amm(-100, 1),
+            100,
+            PositionDirection::Long
+        ));
+        assert!(!amm_wants_to_jit_make(
+            &amm(-99, 1),
+            100,
+            PositionDirection::Long
+        ));
     }
 
     #[test]
     fn amm_wants_to_jit_make_long_flat_or_long_inventory() {
-        assert!(!amm_wants_to_jit_make(&amm(0, 1), 100, PositionDirection::Long));
-        assert!(!amm_wants_to_jit_make(&amm(50, 1), 100, PositionDirection::Long));
+        assert!(!amm_wants_to_jit_make(
+            &amm(0, 1),
+            100,
+            PositionDirection::Long
+        ));
+        assert!(!amm_wants_to_jit_make(
+            &amm(50, 1),
+            100,
+            PositionDirection::Long
+        ));
     }
 
     #[test]
     fn amm_wants_to_jit_make_short_when_long_inventory() {
-        assert!(amm_wants_to_jit_make(&amm(101, 1), 100, PositionDirection::Short));
-        assert!(!amm_wants_to_jit_make(&amm(100, 1), 100, PositionDirection::Short));
-        assert!(!amm_wants_to_jit_make(&amm(0, 1), 100, PositionDirection::Short));
-        assert!(!amm_wants_to_jit_make(&amm(-101, 1), 100, PositionDirection::Short));
+        assert!(amm_wants_to_jit_make(
+            &amm(101, 1),
+            100,
+            PositionDirection::Short
+        ));
+        assert!(!amm_wants_to_jit_make(
+            &amm(100, 1),
+            100,
+            PositionDirection::Short
+        ));
+        assert!(!amm_wants_to_jit_make(
+            &amm(0, 1),
+            100,
+            PositionDirection::Short
+        ));
+        assert!(!amm_wants_to_jit_make(
+            &amm(-101, 1),
+            100,
+            PositionDirection::Short
+        ));
     }
 
     #[test]
     fn amm_wants_to_jit_make_requires_intensity() {
         // amm_jit_intensity == 0 always disables
-        assert!(!amm_wants_to_jit_make(&amm(-101, 0), 100, PositionDirection::Long));
-        assert!(!amm_wants_to_jit_make(&amm(101, 0), 100, PositionDirection::Short));
+        assert!(!amm_wants_to_jit_make(
+            &amm(-101, 0),
+            100,
+            PositionDirection::Long
+        ));
+        assert!(!amm_wants_to_jit_make(
+            &amm(101, 0),
+            100,
+            PositionDirection::Short
+        ));
         // uses the passed order_step_size, not the AMM's own field
-        assert!(amm_wants_to_jit_make(&amm(-101, 1), 100, PositionDirection::Long));
-        assert!(!amm_wants_to_jit_make(&amm(-101, 1), 200, PositionDirection::Long));
+        assert!(amm_wants_to_jit_make(
+            &amm(-101, 1),
+            100,
+            PositionDirection::Long
+        ));
+        assert!(!amm_wants_to_jit_make(
+            &amm(-101, 1),
+            200,
+            PositionDirection::Long
+        ));
     }
 }
