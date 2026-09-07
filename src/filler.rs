@@ -25,7 +25,7 @@ use drift_rs::{
     swift_order_subscriber::{SignedOrderInfo, SwiftOrderStream},
     types::{
         AMM, CommitmentConfig, FeeTier, MarketId, MarketPrecision, MarketStatus, MarketType, Order,
-        OrderTriggerCondition, OrderType, PositionDirection, PostOnlyParam,
+        OrderStatus, OrderTriggerCondition, OrderType, PositionDirection, PostOnlyParam,
         RpcSendTransactionConfig, VersionedMessage, VersionedTransaction,
         accounts::{PerpMarket, User, UserStats},
     },
@@ -341,7 +341,7 @@ impl FillerBot {
                         }
 
                         let mut crosses_and_top_makers = dlob.find_crosses_for_auctions(market_index, MarketType::Perp, slot, oracle_price, Some(&perp_market), trigger_price, None);
-                        crosses_and_top_makers.crosses.retain(|(o, _)| limiter.allow_event(slot, o.order_id));
+                        crosses_and_top_makers.crosses.retain(|(o, _)| limiter.allow_event(slot, (o.user, o.order_id)));
 
                         if !crosses_and_top_makers.crosses.is_empty() {
                             log::info!(target: TARGET, "found auction crosses. market: {},{crosses_and_top_makers:?}", market.index());
@@ -362,6 +362,40 @@ impl FillerBot {
                                 oracle_stale_for_amm,
                                 slot,
                             ).await;
+                        } else if !oracle_stale_for_amm {
+                            // Absorb-only path (terra ABSORB-KEEPER-01r2): DLOB
+                            // crosses exclude queue makers by design, so a fired
+                            // trigger taker with ONLY absorb liquidity never
+                            // reaches try_auction_fill above. Scan for such
+                            // takers directly; skip when the oracle is stale.
+                            let market = MarketId::new(market_index, MarketType::Perp);
+                            let eligible = crate::absorb::find_absorb_eligible_takers(
+                                drift.backend().account_map(),
+                                market,
+                                slot,
+                                4,
+                                &[],
+                            );
+                            for (taker_subaccount, order_id, direction) in eligible {
+                                // Keyed by (taker, order): order ids are
+                                // per-taker (terra ABSORB-KEEPER-03r2c).
+                                if !limiter.allow_event(slot, (taker_subaccount, order_id)) {
+                                    continue;
+                                }
+                                try_absorb_only_fill(
+                                    drift,
+                                    priority_fee,
+                                    config.fill_cu_limit,
+                                    market_index,
+                                    filler_subaccount,
+                                    taker_subaccount,
+                                    order_id,
+                                    direction,
+                                    slot,
+                                    tx_worker_ref.clone(),
+                                )
+                                .await;
+                            }
                         }
 
                         // ghetto rate limit
@@ -550,6 +584,163 @@ async fn try_swift_fill(
         .await;
 }
 
+/// Absorb-only fill for a fired trigger taker invisible to DLOB crosses.
+///
+/// Called only when regular crosses are empty: discovers absorb makers via
+/// UserMap scan (DLOB never contains queue orders) and fills the taker against
+/// them. No trigger ix is needed — eligibility requires the fired marker, i.e.
+/// the trigger already executed. No oracle-update ix either (uses on-chain
+/// oracles; stale-oracle fills safely no-op). One-shot watcher semantics match
+/// the main flow; the resubmit (if any) carries a plain intent and never
+/// recurses.
+#[allow(clippy::too_many_arguments)]
+async fn try_absorb_only_fill(
+    drift: &'static DriftClient,
+    priority_fee: u64,
+    cu_limit: u32,
+    market_index: u16,
+    filler_subaccount: Pubkey,
+    taker_subaccount: Pubkey,
+    taker_order_id: u32,
+    taker_direction: PositionDirection,
+    slot: u64,
+    tx_worker_ref: TxSender,
+) {
+    let taker_account_data = match drift.try_get_account::<User>(&taker_subaccount) {
+        Ok(t) => t,
+        Err(_) => return,
+    };
+    let taker_order_data = match taker_account_data
+        .orders
+        .iter()
+        .find(|o| o.order_id == taker_order_id)
+    {
+        Some(o) => o,
+        None => return,
+    };
+    if !crate::absorb::is_triggered_origin_order(taker_order_data) {
+        return;
+    }
+    let pre_filled = taker_order_data.base_asset_amount_filled;
+    let market = MarketId::new(market_index, MarketType::Perp);
+    let mut absorb_tried: Vec<Pubkey> = Vec::new();
+    let mut maker_accounts: Vec<User> = Vec::new();
+    // Dedupe by maker subaccount (terra ABSORB-KEEPER-02r2c): the finder yields
+    // one entry per (maker, order), so a maker with several eligible queue
+    // orders — or the taker/filler themselves — would otherwise ride along
+    // twice as writable accounts (AccountLoadedTwice reject before on-chain
+    // gates run). Only makers actually included are recorded in absorb_tried.
+    for maker_pubkey in crate::absorb::unique_maker_pubkeys(
+        crate::absorb::find_absorb_makers(
+            drift.backend().account_map(),
+            market,
+            taker_direction,
+            slot,
+            crate::absorb::MAX_ABSORB_MAKERS_PER_FILL,
+            &[],
+        ),
+        &[taker_subaccount, filler_subaccount],
+    ) {
+        if let Ok(maker) = drift.try_get_account::<User>(&maker_pubkey) {
+            absorb_tried.push(maker_pubkey);
+            maker_accounts.push(maker);
+            if maker_accounts.len() >= 16 {
+                break;
+            }
+        }
+    }
+    if maker_accounts.is_empty() {
+        return;
+    }
+    let taker_stats = match drift
+        .try_get_account::<UserStats>(&Wallet::derive_stats_account(&taker_account_data.authority))
+    {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let filler_account_data = match drift.try_get_account::<User>(&filler_subaccount) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    // Close the remaining dup surface (terra ABSORB-KEEPER-02r2d): same-authority
+    // stats collisions among makers + referrer identities. Makers are already
+    // unique-sub here, so this only ever drops true collisions.
+    let mut extra_subs = vec![taker_subaccount, filler_subaccount];
+    let mut extra_stats = vec![
+        Wallet::derive_stats_account(&taker_account_data.authority),
+        Wallet::derive_stats_account(&filler_account_data.authority),
+    ];
+    if taker_stats.is_referred() {
+        extra_subs.push(Wallet::derive_user_account(&taker_stats.referrer, 0));
+        extra_stats.push(Wallet::derive_stats_account(&taker_stats.referrer));
+    }
+    maker_accounts =
+        crate::absorb::canonicalize_maker_accounts(maker_accounts, &extra_subs, &extra_stats);
+    absorb_tried.retain(|m| {
+        maker_accounts
+            .iter()
+            .any(|u| Wallet::derive_user_account(&u.authority, u.sub_account_id) == *m)
+    });
+    if maker_accounts.is_empty() {
+        return;
+    }
+    let mut tx_builder = TransactionBuilder::new(
+        drift.program_data(),
+        filler_subaccount,
+        std::borrow::Cow::Borrowed(&filler_account_data),
+        false,
+    );
+    tx_builder = tx_builder.with_priority_fee(priority_fee, Some(cu_limit));
+    tx_builder = tx_builder.fill_perp_order(
+        market_index,
+        taker_subaccount,
+        &taker_account_data,
+        &taker_stats,
+        Some(taker_order_id),
+        maker_accounts.as_slice(),
+        None,
+    );
+    if let Some(ix) = tx_builder.ixs().last() {
+        if ix.accounts.len() >= 20 {
+            tx_builder = tx_builder.set_ix(
+                1,
+                ComputeBudgetInstruction::set_compute_unit_limit(cu_limit * 2),
+            );
+        }
+    }
+    let tx = tx_builder.build();
+    if let Some(sig) = tx_worker_ref
+        .send_tx(
+            tx,
+            TxIntent::AuctionFill {
+                _taker_order_id: taker_order_id,
+                maker_crosses: Default::default(),
+                has_trigger: true,
+            },
+            cu_limit as u64,
+        )
+        .await
+    {
+        if !absorb_tried.is_empty() {
+            let watcher_sender = tx_worker_ref.clone();
+            tokio::spawn(watch_absorb_fill_once(
+                drift,
+                watcher_sender,
+                sig,
+                taker_subaccount,
+                taker_order_id,
+                pre_filled,
+                market_index,
+                taker_direction,
+                filler_subaccount,
+                priority_fee,
+                cu_limit,
+                absorb_tried,
+            ));
+        }
+    }
+}
+
 /// Try to fill an auction order
 ///
 /// - `auction_crosses` list of one or more crosses to fill
@@ -715,6 +906,64 @@ async fn try_auction_fill(
                 }
             }
         }
+        // Absorb discovery (AUDIT_PLAN_ABSORB_ORDER.md §4): DLOB never contains
+        // queue makers, so scan subscribed users when the taker is, or is about
+        // to become, triggered-origin. A taker whose trigger ix is already in
+        // THIS transaction (`taker_is_trigger`, with `!can_trigger` returned
+        // above) fires before the fill runs, so it counts as eligible even
+        // though the pre-tx snapshot still shows an unfired marker — the
+        // contract gates stay the authority either way.
+        // Duplicate writable makers would fail the tx, so exclude makers that
+        // are already in the list (derived subaccount addresses).
+        // `absorb_tried` records what rode along, for the one-shot rescan
+        // watcher below.
+        let mut absorb_tried: Vec<Pubkey> = Vec::new();
+        let taker_pre_filled: Option<u64> = taker_account_data
+            .orders
+            .iter()
+            .find(|o| o.order_id == taker_order.order_id)
+            .map(|o| o.base_asset_amount_filled);
+        let taker_snapshot_triggered = taker_account_data
+            .orders
+            .iter()
+            .find(|o| o.order_id == taker_order.order_id)
+            .map(crate::absorb::is_triggered_origin_order)
+            .unwrap_or(false);
+        if taker_is_trigger || taker_snapshot_triggered {
+            let mut known: std::collections::BTreeSet<Pubkey> = maker_accounts
+                .iter()
+                .map(|m| Wallet::derive_user_account(&m.authority, m.sub_account_id))
+                .collect();
+            // Same hazard as the absorb-only path (terra ABSORB-KEEPER-02r2c):
+            // taker/filler may themselves own absorb orders — never attach them
+            // as makers (duplicate writable → AccountLoadedTwice reject).
+            known.insert(taker_subaccount);
+            known.insert(filler_subaccount);
+            let room = 16usize.saturating_sub(maker_accounts.len());
+            let want = room.min(crate::absorb::MAX_ABSORB_MAKERS_PER_FILL);
+            if want > 0 {
+                for (maker_pubkey, _order_id) in crate::absorb::find_absorb_makers(
+                    drift.backend().account_map(),
+                    MarketId::new(market_index, MarketType::Perp),
+                    crosses.taker_direction,
+                    slot,
+                    want + maker_accounts.len(),
+                    &[],
+                ) {
+                    if !known.insert(maker_pubkey) {
+                        continue;
+                    }
+                    if let Ok(maker) = drift.try_get_account::<User>(&maker_pubkey) {
+                        absorb_tried.push(maker_pubkey);
+                        maker_accounts.push(maker);
+                        if maker_accounts.len() >= 16 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         if !effective_vamm_cross && maker_accounts.is_empty() {
             if oracle_stale_for_amm && crosses.has_vamm_cross {
                 log::info!(target: TARGET, "skip vAMM fill: oracle stale for AMM (market={market_index})");
@@ -724,52 +973,62 @@ async fn try_auction_fill(
             return;
         }
 
-        if maker_accounts.len() < 3 {
+        if maker_accounts.len() < 3 && absorb_tried.is_empty() {
+            // Legacy top-maker fallback, unchanged for non-absorb flows.
             if crosses.taker_direction == PositionDirection::Long {
                 maker_accounts = top_maker_asks.clone();
             } else {
                 maker_accounts = top_maker_bids.clone();
             }
-        }
-
-        // Absorb discovery (AUDIT_PLAN_ABSORB_ORDER.md §4): DLOB never contains
-        // queue makers, so scan subscribed users when the taker is
-        // triggered-origin. Contract gates stay the backstop for misroutes.
-        // Duplicate writable makers would fail the tx, so exclude makers that
-        // are already in the list (derived subaccount addresses).
-        if let Some(taker_order_data) = taker_account_data
-            .orders
-            .iter()
-            .find(|o| o.order_id == taker_order.order_id)
-        {
-            if crate::absorb::is_triggered_origin_order(taker_order_data) {
-                let mut known: std::collections::BTreeSet<Pubkey> = maker_accounts
+        } else if !absorb_tried.is_empty() && maker_accounts.len() < 3 {
+            // Absorb flows keep their discovered makers; top up with top-of-book
+            // makers as queue anchors (spot has no TWAP fallback), deduped.
+            let mut known: std::collections::BTreeSet<Pubkey> =
+                absorb_tried.iter().copied().collect();
+            known.extend(
+                maker_accounts
                     .iter()
-                    .map(|m| Wallet::derive_user_account(&m.authority, m.sub_account_id))
-                    .collect();
-                let room = 16usize.saturating_sub(maker_accounts.len());
-                let want = room.min(crate::absorb::MAX_ABSORB_MAKERS_PER_FILL);
-                if want > 0 {
-                    for (maker_pubkey, _order_id) in crate::absorb::find_absorb_makers(
-                        drift.backend().account_map(),
-                        MarketId::new(market_index, MarketType::Perp),
-                        crosses.taker_direction,
-                        slot,
-                        want + maker_accounts.len(),
-                    ) {
-                        if !known.insert(maker_pubkey) {
-                            continue;
-                        }
-                        if let Ok(maker) = drift.try_get_account::<User>(&maker_pubkey) {
-                            maker_accounts.push(maker);
-                            if maker_accounts.len() >= 16 {
-                                break;
-                            }
-                        }
-                    }
+                    .map(|m| Wallet::derive_user_account(&m.authority, m.sub_account_id)),
+            );
+            let tops = if crosses.taker_direction == PositionDirection::Long {
+                &top_maker_asks
+            } else {
+                &top_maker_bids
+            };
+            for m in tops {
+                if maker_accounts.len() >= 3 {
+                    break;
+                }
+                if known.insert(Wallet::derive_user_account(&m.authority, m.sub_account_id)) {
+                    maker_accounts.push(m.clone());
                 }
             }
         }
+
+        // Canonicalize makers before the fill (terra ABSORB-KEEPER-02r2d):
+        // DLOB crosses / top-maker fallback can carry several orders from one
+        // subaccount, and fill_perp_order appends every maker User+UserStats as
+        // writable with no dedupe — any repeat is a guaranteed AccountLoadedTwice
+        // reject. First-wins; no-op for every previously-successful tx.
+        let taker_stats_ref = taker_stats.as_ref().expect("taker stats checked above");
+        let mut extra_subs = vec![taker_subaccount, filler_subaccount];
+        let mut extra_stats = vec![
+            Wallet::derive_stats_account(&taker_account_data.authority),
+            Wallet::derive_stats_account(&filler_account_data.authority),
+        ];
+        if taker_stats_ref.is_referred() {
+            extra_subs.push(Wallet::derive_user_account(&taker_stats_ref.referrer, 0));
+            extra_stats.push(Wallet::derive_stats_account(&taker_stats_ref.referrer));
+        }
+        maker_accounts =
+            crate::absorb::canonicalize_maker_accounts(maker_accounts, &extra_subs, &extra_stats);
+        // Keep only absorb makers that survived: dropped duplicates were never
+        // tried, so the watcher must not exclude them from its rescan.
+        absorb_tried.retain(|m| {
+            maker_accounts
+                .iter()
+                .any(|u| Wallet::derive_user_account(&u.authority, u.sub_account_id) == *m)
+        });
 
         tx_builder = tx_builder.fill_perp_order(
             market_index,
@@ -793,7 +1052,9 @@ async fn try_auction_fill(
 
         let tx = tx_builder.build();
 
-        tx_worker_ref
+        // Capture before `crosses` moves into the intent below.
+        let taker_direction = crosses.taker_direction;
+        let sent_sig = tx_worker_ref
             .send_tx(
                 tx,
                 TxIntent::AuctionFill {
@@ -804,7 +1065,172 @@ async fn try_auction_fill(
                 cu_limit as u64,
             )
             .await;
+
+        // One-shot absorb rescan watcher (AUDIT_PLAN_ABSORB_ORDER.md §4): if this
+        // attempt carried absorb makers, watch for confirmation; on a confirmed
+        // zero-fill with the taker still open, run ONE fresh scan (excluding
+        // makers already tried) and resubmit once. No recursion: resubmits use
+        // a plain intent and never spawn watchers.
+        if !absorb_tried.is_empty() {
+            if let (Some(sig), Some(pre_filled)) = (sent_sig, taker_pre_filled) {
+                let watcher_sender = tx_worker_ref.clone();
+                tokio::spawn(watch_absorb_fill_once(
+                    drift,
+                    watcher_sender,
+                    sig,
+                    taker_subaccount,
+                    taker_order.order_id,
+                    pre_filled,
+                    market_index,
+                    taker_direction,
+                    filler_subaccount,
+                    priority_fee,
+                    cu_limit,
+                    absorb_tried,
+                ));
+            }
+        }
     }
+}
+
+/// One-shot absorb rescan after a confirmed zero-fill (see plan §4).
+///
+/// Bounds: at most one resubmit per trigger event; gives up silently (log only)
+/// when the taker advanced/closed, lost triggered status, or no fresh makers
+/// exist. Never recurses — the resubmit below carries no watcher.
+async fn watch_absorb_fill_once(
+    drift: &'static DriftClient,
+    tx_sender: TxSender,
+    sig: solana_sdk::signature::Signature,
+    taker_subaccount: Pubkey,
+    taker_order_id: u32,
+    pre_filled: u64,
+    market_index: u16,
+    taker_direction: PositionDirection,
+    filler_subaccount: Pubkey,
+    priority_fee: u64,
+    cu_limit: u32,
+    tried_makers: Vec<Pubkey>,
+) {
+    // Wait for confirmation; on timeout/RPC error there is nothing safe to
+    // conclude — give up and let the normal event loop retry.
+    if !drift.rpc().confirm_transaction(&sig).await.unwrap_or(false) {
+        return;
+    }
+    let taker: User = match drift.try_get_account::<User>(&taker_subaccount) {
+        Ok(t) => t,
+        Err(_) => return,
+    };
+    let taker_order = match taker.orders.iter().find(|o| o.order_id == taker_order_id) {
+        Some(o) => o,
+        None => return,
+    };
+    // Strict zero-progress only: any fill (even partial) means the normal flow
+    // is working and the loop will keep driving it. The order must also still
+    // be Open: a filled/cancelled order keeps its filled amount, and resubmits
+    // for it would only waste a tx.
+    if taker_order.base_asset_amount_filled != pre_filled {
+        return;
+    }
+    if taker_order.status() != Some(OrderStatus::Open) {
+        return;
+    }
+    if !crate::absorb::is_triggered_origin_order(taker_order) {
+        return;
+    }
+    let slot = match drift.rpc().get_slot().await {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let fresh = crate::absorb::find_absorb_makers(
+        drift.backend().account_map(),
+        MarketId::new(market_index, MarketType::Perp),
+        taker_direction,
+        slot,
+        crate::absorb::MAX_ABSORB_MAKERS_PER_FILL,
+        &tried_makers,
+    );
+    if fresh.is_empty() {
+        log::info!(target: TARGET, "absorb rescan: no fresh makers, giving up");
+        return;
+    }
+    let mut makers = Vec::with_capacity(fresh.len());
+    // Same dedupe as the initial attach (terra ABSORB-KEEPER-02r2c): unique
+    // maker subaccounts only, never the taker/filler themselves.
+    for maker_pubkey in
+        crate::absorb::unique_maker_pubkeys(fresh, &[taker_subaccount, filler_subaccount])
+    {
+        if let Ok(m) = drift.try_get_account::<User>(&maker_pubkey) {
+            makers.push(m);
+        }
+    }
+    if makers.is_empty() {
+        return;
+    }
+    let taker_stats =
+        match drift.try_get_account::<UserStats>(&Wallet::derive_stats_account(&taker.authority)) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+    let filler_account_data = match drift.try_get_account::<User>(&filler_subaccount) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    // Same dup closure as the other paths (terra ABSORB-KEEPER-02r2d).
+    let mut extra_subs = vec![taker_subaccount, filler_subaccount];
+    let mut extra_stats = vec![
+        Wallet::derive_stats_account(&taker.authority),
+        Wallet::derive_stats_account(&filler_account_data.authority),
+    ];
+    if taker_stats.is_referred() {
+        extra_subs.push(Wallet::derive_user_account(&taker_stats.referrer, 0));
+        extra_stats.push(Wallet::derive_stats_account(&taker_stats.referrer));
+    }
+    makers = crate::absorb::canonicalize_maker_accounts(makers, &extra_subs, &extra_stats);
+    if makers.is_empty() {
+        return;
+    }
+    let mut tx_builder = TransactionBuilder::new(
+        drift.program_data(),
+        filler_subaccount,
+        std::borrow::Cow::Borrowed(&filler_account_data),
+        false,
+    );
+    tx_builder = tx_builder.with_priority_fee(priority_fee, Some(cu_limit));
+    tx_builder = tx_builder.fill_perp_order(
+        market_index,
+        taker_subaccount,
+        &taker,
+        &taker_stats,
+        Some(taker_order_id),
+        makers.as_slice(),
+        None,
+    );
+    if let Some(ix) = tx_builder.ixs().last() {
+        if ix.accounts.len() >= 20 {
+            tx_builder = tx_builder.set_ix(
+                1,
+                ComputeBudgetInstruction::set_compute_unit_limit(cu_limit * 2),
+            );
+        }
+    }
+    let tx = tx_builder.build();
+    log::info!(
+        target: TARGET,
+        "absorb rescan: resubmitting fill with {} fresh makers (one-shot)",
+        makers.len()
+    );
+    tx_sender
+        .send_tx(
+            tx,
+            TxIntent::AuctionFill {
+                _taker_order_id: taker_order_id,
+                maker_crosses: Default::default(),
+                has_trigger: true,
+            },
+            cu_limit as u64,
+        )
+        .await;
 }
 
 /// Try to uncross top of book

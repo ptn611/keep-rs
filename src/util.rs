@@ -26,7 +26,10 @@ use pyth_lazer_protocol::{
 use solana_sdk::signature::Signature;
 
 pub struct OrderSlotLimiter<const N: usize> {
-    slots: [Vec<u32>; N],
+    // Keyed by (taker subaccount, order id): order ids are scoped per taker,
+    // so keying by id alone lets one taker throttle unrelated takers sharing
+    // the same id (terra ABSORB-KEEPER-03r2c).
+    slots: [Vec<(Pubkey, u32)>; N],
     generations: [u64; N],
 }
 
@@ -37,7 +40,7 @@ impl<const N: usize> OrderSlotLimiter<N> {
         Self { slots, generations }
     }
 
-    pub fn allow_event(&mut self, g: u64, id: u32) -> bool {
+    pub fn allow_event(&mut self, g: u64, id: (Pubkey, u32)) -> bool {
         let idx = (g % N as u64) as usize;
 
         // Replace old generation
@@ -74,7 +77,7 @@ impl<const N: usize> OrderSlotLimiter<N> {
         }
     }
 
-    pub fn _check_event(&self, g: u64, id: u32) -> bool {
+    pub fn _check_event(&self, g: u64, id: (Pubkey, u32)) -> bool {
         // Check generations g - 1 and g - 4
         for i in 1..=4 {
             let past_g = g.saturating_sub(i);
@@ -654,73 +657,89 @@ mod tests {
         assert_eq!(fixed_rate(999).value_ms(), 200);
     }
 
+    fn taker_key(taker: u8, order: u32) -> (Pubkey, u32) {
+        (Pubkey::new_from_array([taker; 32]), order)
+    }
+
     #[test]
     fn order_slot_limiter_allows_first_event_in_generation() {
         let mut limiter = OrderSlotLimiter::<40>::new();
-        assert!(limiter.allow_event(10, 7));
+        assert!(limiter.allow_event(10, taker_key(1, 7)));
     }
 
     #[test]
     fn order_slot_limiter_rejects_duplicate_in_same_generation() {
         let mut limiter = OrderSlotLimiter::<40>::new();
-        assert!(limiter.allow_event(10, 7));
-        assert!(!limiter.allow_event(10, 7));
+        assert!(limiter.allow_event(10, taker_key(1, 7)));
+        assert!(!limiter.allow_event(10, taker_key(1, 7)));
     }
 
     #[test]
     fn order_slot_limiter_rejects_ids_from_g2_to_g4() {
         let mut limiter = OrderSlotLimiter::<40>::new();
-        assert!(limiter.allow_event(10, 7));
+        assert!(limiter.allow_event(10, taker_key(1, 7)));
         // g-2: rejected
-        assert!(!limiter.allow_event(12, 7));
+        assert!(!limiter.allow_event(12, taker_key(1, 7)));
         // g-3: rejected
-        assert!(!limiter.allow_event(13, 7));
+        assert!(!limiter.allow_event(13, taker_key(1, 7)));
         // g-4: rejected
-        assert!(!limiter.allow_event(14, 7));
+        assert!(!limiter.allow_event(14, taker_key(1, 7)));
     }
 
     #[test]
     fn order_slot_limiter_allows_id_from_previous_generation_gap() {
         let mut limiter = OrderSlotLimiter::<40>::new();
-        assert!(limiter.allow_event(10, 7));
+        assert!(limiter.allow_event(10, taker_key(1, 7)));
         // g-1 is NOT checked by allow_event (only g-2..=g-4)
-        assert!(limiter.allow_event(11, 7));
+        assert!(limiter.allow_event(11, taker_key(1, 7)));
     }
 
     #[test]
     fn order_slot_limiter_reallows_after_past_window() {
         let mut limiter = OrderSlotLimiter::<40>::new();
-        assert!(limiter.allow_event(10, 7));
+        assert!(limiter.allow_event(10, taker_key(1, 7)));
         // g-5 = 10, outside the g-2..=g-4 window
-        assert!(limiter.allow_event(15, 7));
+        assert!(limiter.allow_event(15, taker_key(1, 7)));
     }
 
     #[test]
     fn order_slot_limiter_check_event_includes_g1() {
         let mut limiter = OrderSlotLimiter::<40>::new();
-        assert!(limiter.allow_event(10, 7));
-        assert!(!limiter._check_event(11, 7));
-        assert!(limiter._check_event(15, 7));
+        assert!(limiter.allow_event(10, taker_key(1, 7)));
+        assert!(!limiter._check_event(11, taker_key(1, 7)));
+        assert!(limiter._check_event(15, taker_key(1, 7)));
     }
 
     #[test]
     fn order_slot_limiter_wraps_after_n_generations() {
         let mut limiter = OrderSlotLimiter::<40>::new();
-        assert!(limiter.allow_event(0, 7));
+        assert!(limiter.allow_event(0, taker_key(1, 7)));
         // 40 generations later the same bucket is recycled, generation is
         // replaced, and the old id is forgotten.
-        assert!(limiter.allow_event(40, 7));
+        assert!(limiter.allow_event(40, taker_key(1, 7)));
         // A distinct generation in the same bucket then stores its own ids.
-        assert!(limiter.allow_event(80, 8));
-        assert!(!limiter.allow_event(80, 8));
+        assert!(limiter.allow_event(80, taker_key(1, 8)));
+        assert!(!limiter.allow_event(80, taker_key(1, 8)));
     }
 
     #[test]
     fn order_slot_limiter_distinct_ids_in_same_generation() {
         let mut limiter = OrderSlotLimiter::<40>::new();
-        assert!(limiter.allow_event(10, 1));
-        assert!(limiter.allow_event(10, 2));
-        assert!(limiter.allow_event(10, 3));
+        assert!(limiter.allow_event(10, taker_key(1, 1)));
+        assert!(limiter.allow_event(10, taker_key(1, 2)));
+        assert!(limiter.allow_event(10, taker_key(1, 3)));
+    }
+
+    #[test]
+    fn order_slot_limiter_keys_by_taker_not_just_order_id() {
+        // terra ABSORB-KEEPER-03r2c: order ids are scoped per taker — distinct
+        // takers sharing an order id must not throttle/starve each other.
+        let mut limiter = OrderSlotLimiter::<40>::new();
+        assert!(limiter.allow_event(10, taker_key(1, 1)));
+        assert!(limiter.allow_event(10, taker_key(2, 1)));
+        // same taker+order still throttled
+        assert!(!limiter.allow_event(10, taker_key(1, 1)));
+        assert!(!limiter.allow_event(12, taker_key(2, 1)));
     }
 
     #[test]
