@@ -2417,14 +2417,14 @@ impl PrimaryLiquidationStrategy {
         let maker_pubkeys: Vec<Pubkey> = if base_asset_amount >= 0 {
             // only want maker orders so don't pass vamm or trigger price
             l3_book
-                .asks(Some(oracle_price), None, None)
+                .asks(Some(oracle_price), None, None, None)
                 .filter(|o| o.is_maker())
                 .map(|m| m.user)
                 .take(3)
                 .collect()
         } else {
             l3_book
-                .bids(Some(oracle_price), None, None)
+                .bids(Some(oracle_price), None, None, None)
                 .filter(|o| o.is_maker())
                 .map(|m| m.user)
                 .take(3)
