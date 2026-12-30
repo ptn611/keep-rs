@@ -331,7 +331,7 @@ impl FillerBot {
                         let oracle_stale_for_amm = chain_oracle_data.delay > slots_before_stale_for_amm;
                         log::debug!(target: TARGET, "oracle_stale_for_amm={} (delay={}, market={})", oracle_stale_for_amm, chain_oracle_data.delay, market_index);
                         let mut oracle_price = chain_oracle_data.price as u64;
-                        let trigger_price = perp_market.get_trigger_price(oracle_price as i64, unix_now, use_median_trigger_price).unwrap_or(oracle_price);
+                        let trigger_price = oracle_price;
                         let mut pyth_update = None;
                         if let Some(p) = pyth_oracle_prices.get(&market_index) {
                             if oracle_price != p.price {
