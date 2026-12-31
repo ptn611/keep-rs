@@ -9,7 +9,7 @@ keywords = ["drift", "defi", "solana", "trading-bot", "liquidity"]
 categories = ["financial", "network-programming"]
 
 [dependencies]
-anchor-lang = "1.1"
+anchor-lang = "1.2"
 axum = "0.8"
 clap = { version = "4.5.40", "features" = ["env", "derive"] }
 crossbeam = { version = "0.8.4", features = ["crossbeam-channel"] }
